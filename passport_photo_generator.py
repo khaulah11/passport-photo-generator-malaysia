@@ -78,29 +78,22 @@ def draw_guidelines(img_rgb):
     return guide
 
 def create_enhancements(base_img):
-    """Jana 6 variasi tona gambar seperti di 123passportphoto"""
+    """Jana 6 variasi tona gambar"""
     variants = {}
     variants["Original"] = base_img
-    
-    # 1. Cerah sikit
     variants["Enhancement 1 (Cerah)"] = ImageEnhance.Brightness(base_img).enhance(1.08)
     
-    # 2. Cerah + Kontras lembut
     e2 = ImageEnhance.Brightness(base_img).enhance(1.10)
     variants["Enhancement 2 (Studio)"] = ImageEnhance.Contrast(e2).enhance(1.08)
     
-    # 3. Tajam + Jelas
     e3 = ImageEnhance.Sharpness(base_img).enhance(1.35)
     variants["Enhancement 3 (Tajam)"] = ImageEnhance.Contrast(e3).enhance(1.05)
     
-    # 4. Cerah + Lebih berseri (Color + Brightness)
     e4 = ImageEnhance.Brightness(base_img).enhance(1.14)
     variants["Enhancement 4 (Berseri)"] = ImageEnhance.Color(e4).enhance(1.08)
     
-    # 5. Kontras tinggi + Tajam
     e5 = ImageEnhance.Contrast(base_img).enhance(1.12)
     variants["Enhancement 5 (High Contrast)"] = ImageEnhance.Sharpness(e5).enhance(1.20)
-    
     return variants
 
 def generate_4r_sheet(passport_img):
@@ -119,7 +112,7 @@ def generate_4r_sheet(passport_img):
             x = margin_x + c * (pw + margin_x)
             y = margin_y + r * (ph + margin_y)
             sheet.paste(passport_img, (x, y))
-            draw.rectangle([x-1, y-1, x + pw + 1, y + ph + 1], outline=(200, 200, 200), width=1)
+            draw.rectangle([x - 1, y - 1, x + pw + 1, y + ph + 1], outline=(200, 200, 200), width=1)
     return sheet
 
 # --- UI UTAMA ---
@@ -134,4 +127,154 @@ tab1, tab2, tab3, tab4 = st.tabs([
 ])
 
 with tab1:
-    st
+    st.subheader("Pilih Jenis Dokumen Malaysia")
+    selected_preset = st.radio(
+        "Senarai saiz & warna latar belakang:",
+        list(PRESETS.keys()),
+        index=0
+    )
+    target_w, target_h, bg_color, bg_label = PRESETS[selected_preset]
+    st.info(f"Saiz dipilih: **{target_w} × {target_h} px** (300 DPI) | Latar Belakang: **{bg_label}**")
+    
+    uploaded_file = st.file_uploader("Muat naik gambar asal (JPG / PNG):", type=["jpg", "jpeg", "png"])
+    use_ai_bg = st.checkbox("Buang & tukar latar belakang secara automatik (AI)", value=REMBG_AVAILABLE)
+
+if uploaded_file is not None:
+    file_bytes = uploaded_file.getvalue()
+    
+    if use_ai_bg and REMBG_AVAILABLE:
+        if "processed_key" not in st.session_state or st.session_state["processed_key"] != (file_bytes, selected_preset):
+            with st.spinner("Sedang menukar latar belakang dengan AI..."):
+                subject_rgba = remove_bg_cached(file_bytes)
+                st.session_state["subject_rgba"] = subject_rgba
+                st.session_state["processed_key"] = (file_bytes, selected_preset)
+        base_rgba = st.session_state["subject_rgba"]
+    else:
+        base_rgba = Image.open(io.BytesIO(file_bytes)).convert("RGBA")
+        
+    bg_layer = Image.new("RGBA", base_rgba.size, bg_color)
+    bg_layer.paste(base_rgba, (0, 0), base_rgba)
+    composed_rgb = bg_layer.convert("RGB")
+
+    with tab2:
+        st.subheader("Crop & Laraskan Kedudukan Gambar")
+        
+        mode_crop = st.radio(
+            "Pilih cara crop:",
+            ["Guna Slider (Paling Stabil)", "Guna Kotak Seret (st_cropper)"],
+            horizontal=True
+        )
+        
+        col_crop, col_prev = st.columns([1.8, 1])
+        
+        if mode_crop == "Guna Kotak Seret (st_cropper)":
+            with col_crop:
+                st.caption("Tarik bucu atau geser kotak biru di atas gambar.")
+                disp_img = composed_rgb.copy()
+                disp_img.thumbnail((600, 600))
+                aspect_ratio = (target_w, target_h)
+                cropped_img = st_cropper(
+                    disp_img,
+                    realtime_update=True,
+                    box_color="#2563EB",
+                    aspect_ratio=aspect_ratio,
+                    key="passport_cropper"
+                )
+            final_resized = cropped_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        else:
+            with col_crop:
+                st.caption("Laraskan slider untuk zoom dan gerakkan muka ke tengah garis biru.")
+                zoom = st.slider("🔍 Zoom", min_value=0.5, max_value=2.5, value=1.0, step=0.05)
+                shift_x = st.slider("↔️ Kiri / Kanan", min_value=-300, max_value=300, value=0, step=5)
+                shift_y = st.slider("↕️ Atas / Bawah", min_value=-300, max_value=300, value=0, step=5)
+                
+                cw, ch = composed_rgb.size
+                base_h = min(ch, cw * (target_h / target_w))
+                crop_h = base_h / zoom
+                crop_w = crop_h * (target_w / target_h)
+                
+                center_x = (cw / 2) - shift_x
+                center_y = (ch / 2) - shift_y
+                
+                left = int(center_x - crop_w / 2)
+                top = int(center_y - crop_h / 2)
+                right = int(left + crop_w)
+                bottom = int(top + crop_h)
+                
+                canvas_crop = Image.new("RGB", (int(crop_w), int(crop_h)), bg_color[:3])
+                paste_x = max(0, -left)
+                paste_y = max(0, -top)
+                src_left = max(0, left)
+                src_top = max(0, top)
+                src_right = min(cw, right)
+                src_bottom = min(ch, bottom)
+                
+                if src_right > src_left and src_bottom > src_top:
+                    sub = composed_rgb.crop((src_left, src_top, src_right, src_bottom))
+                    canvas_crop.paste(sub, (paste_x, paste_y))
+                    
+                final_resized = canvas_crop.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+        with col_prev:
+            st.markdown("**Pra-tonton Garis Panduan IMI:**")
+            st.image(draw_guidelines(final_resized), caption="Garis atas kepala & dagu", use_container_width=True)
+
+    with tab3:
+        st.subheader("Pilih Variasi Enhancement Terbaik")
+        variants = create_enhancements(final_resized)
+        variant_names = list(variants.keys())
+        
+        cols_r1 = st.columns(3)
+        for i in range(3):
+            with cols_r1[i]:
+                st.markdown(f"**{variant_names[i]}**")
+                st.image(variants[variant_names[i]], use_container_width=True)
+                
+        cols_r2 = st.columns(3)
+        for i in range(3, 6):
+            with cols_r2[i - 3]:
+                st.markdown(f"**{variant_names[i]}**")
+                st.image(variants[variant_names[i]], use_container_width=True)
+                
+        chosen_name = st.radio("Pilih gambar akhir anda:", variant_names, horizontal=True)
+        chosen_img = variants[chosen_name]
+
+    with tab4:
+        st.subheader("Muat Turun Hasil Akhir")
+        c1, c2 = st.columns([1, 1.5])
+        
+        with c1:
+            st.markdown(f"**Gambar Tunggal ({chosen_name})**")
+            st.image(chosen_img, width=250)
+            
+            buf_single = io.BytesIO()
+            chosen_img.save(buf_single, format="JPEG", quality=95, dpi=(300, 300))
+            st.download_button(
+                label="💾 Muat Turun Gambar Tunggal (JPG)",
+                data=buf_single.getvalue(),
+                file_name=f"gambar_rasmi_{target_w}x{target_h}.jpg",
+                mime="image/jpeg",
+                use_container_width=True
+            )
+            
+        with c2:
+            st.markdown("**Helaian Cetak 4R (6 Keping)**")
+            sheet_4r = generate_4r_sheet(chosen_img)
+            st.image(sheet_4r, use_container_width=True)
+            
+            buf_4r = io.BytesIO()
+            sheet_4r.save(buf_4r, format="JPEG", quality=95, dpi=(300, 300))
+            st.download_button(
+                label="🖨️ Muat Turun Helaian Cetak 4R (JPG)",
+                data=buf_4r.getvalue(),
+                file_name="helaian_4R_6keping.jpg",
+                mime="image/jpeg",
+                use_container_width=True
+            )
+else:
+    with tab2:
+        st.warning("Sila muat naik gambar dahulu di tab **1️⃣ Pilih Jenis & Upload**.")
+    with tab3:
+        st.warning("Sila muat naik gambar dahulu di tab **1️⃣ Pilih Jenis & Upload**.")
+    with tab4:
+        st.warning("Sila muat naik gambar dahulu di tab **1️⃣ Pilih Jenis & Upload**.")
