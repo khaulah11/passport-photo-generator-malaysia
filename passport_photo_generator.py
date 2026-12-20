@@ -1,16 +1,15 @@
 import streamlit as st
-import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance
+from streamlit_cropper import st_cropper
 import io
 
-# Konfigurasi Halaman Streamlit
+# Konfigurasi Halaman
 st.set_page_config(
-    page_title="Penjana Gambar Pasport Malaysia",
+    page_title="Penjana Gambar Pasport & Visa Malaysia",
     page_icon="🇲🇾",
     layout="wide"
 )
 
-# Visual Styling CSS
 st.markdown("""
     <style>
     .main-title {
@@ -18,28 +17,23 @@ st.markdown("""
         color: #1E3A8A;
         font-weight: 700;
         text-align: center;
-        margin-bottom: 0.5rem;
+        margin-bottom: 0.2rem;
     }
     .sub-title {
         font-size: 1rem;
         color: #4B5563;
         text-align: center;
-        margin-bottom: 2rem;
+        margin-bottom: 1.5rem;
     }
     </style>
 """, unsafe_allow_html=True)
 
-# Semakan modul rembg
+# Semakan rembg
 try:
     from rembg import remove, new_session
     REMBG_AVAILABLE = True
 except ImportError:
     REMBG_AVAILABLE = False
-
-# SPESIFIKASI PASPORT MALAYSIA (300 DPI)
-# 35mm x 50mm -> 413px x 591px
-PASSPORT_WIDTH = 413
-PASSPORT_HEIGHT = 591
 
 @st.cache_resource
 def get_rembg_session():
@@ -47,189 +41,208 @@ def get_rembg_session():
         return new_session("u2net")
     return None
 
-def detect_subject_bbox(subject_rgba):
-    """Mendapatkan koordinat subjek manusia berasaskan saluran Alpha (Tanpa OpenCV)"""
-    alpha = subject_rgba.split()[-1]
-    bbox = alpha.getbbox()
-    return bbox
+# --- PRESET DOKUMEN MALAYSIA ---
+# Saiz pada 300 DPI: (lebar_px, tinggi_px, kod_warna_bg, keterangan)
+PRESETS = {
+    "Passport (White background) (35 × 50 mm)": (413, 591, (255, 255, 255, 255), "Putih"),
+    "Passport (Blue background) (35 × 50 mm)": (413, 591, (0, 114, 206, 255), "Biru"),
+    "Visa (White background) (35 × 50 mm)": (413, 591, (255, 255, 255, 255), "Putih"),
+    "Visa (Blue background) (35 × 50 mm)": (413, 591, (0, 114, 206, 255), "Biru"),
+    "APEC Business Travel Card (35 × 50 mm)": (413, 591, (255, 255, 255, 255), "Putih"),
+    "eVisa (35 × 50 mm)": (413, 591, (255, 255, 255, 255), "Putih"),
+    "Visa (White background) (35 × 45 mm)": (413, 531, (255, 255, 255, 255), "Putih"),
+    "Visa (Blue background) (35 × 45 mm)": (413, 531, (0, 114, 206, 255), "Biru"),
+}
 
-def process_passport_image(image_input, perform_bg_remove, scale_factor, shift_x, shift_y):
-    # 1. Hadkan dimensi gambar asal maksima 1400px untuk kelancaran RAM
-    max_dim = 1400
-    w, h = image_input.size
+def remove_bg_cached(img_bytes):
+    """Buang latar belakang dengan saiz terkawal supaya jimat RAM"""
+    img = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+    max_dim = 1200
+    w, h = img.size
     if max(w, h) > max_dim:
-        scale_ratio = max_dim / float(max(w, h))
-        new_w = int(w * scale_ratio)
-        new_h = int(h * scale_ratio)
-        working_img = image_input.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    else:
-        working_img = image_input.copy()
+        ratio = max_dim / float(max(w, h))
+        img = img.resize((int(w * ratio), int(h * ratio)), Image.Resampling.LANCZOS)
+    session = get_rembg_session()
+    return remove(img, session=session).convert("RGBA")
 
-    # 2. Buang latar belakang menggunakan AI rembg
-    if perform_bg_remove and REMBG_AVAILABLE:
-        session = get_rembg_session()
-        subject_img = remove(working_img, session=session).convert("RGBA")
-    else:
-        subject_img = working_img.convert("RGBA")
-    
-    img_w, img_h = subject_img.size
-    subject_bbox = detect_subject_bbox(subject_img)
-    
-    # 3. Pengiraan pusat subjek & saiz pemotongan
-    if subject_bbox is not None and perform_bg_remove:
-        bx1, by1, bx2, by2 = subject_bbox
-        bw = bx2 - bx1
-        bh = by2 - by1
-        
-        # Anggarkan pusat muka di 25% dari bahagian atas subjek
-        center_x = (bx1 + bx2) / 2 + shift_x
-        center_y = by1 + (bh * 0.25) + shift_y
-        
-        crop_h = (bh * 0.75) / scale_factor
-        crop_w = crop_h * (PASSPORT_WIDTH / PASSPORT_HEIGHT)
-    else:
-        center_x = (img_w / 2) + shift_x
-        center_y = (img_h * 0.40) + shift_y
-        crop_h = (min(img_h, img_w * (PASSPORT_HEIGHT / PASSPORT_WIDTH)) * 0.85) / scale_factor
-        crop_w = crop_h * (PASSPORT_WIDTH / PASSPORT_HEIGHT)
+def draw_guidelines(img_rgb):
+    """Lukis garis biru penanda atas kepala & dagu"""
+    guide = img_rgb.copy()
+    draw = ImageDraw.Draw(guide)
+    w, h = guide.size
+    top_y = int(h * 0.16)
+    chin_y = int(h * 0.72)
+    draw.line([(int(w * 0.2), top_y), (int(w * 0.8), top_y)], fill=(37, 99, 235), width=3)
+    draw.line([(int(w * 0.2), chin_y), (int(w * 0.8), chin_y)], fill=(37, 99, 235), width=3)
+    draw.line([(w // 2, 0), (w // 2, h)], fill=(147, 197, 253), width=1)
+    return guide
 
-    # Titik sempadan pemotongan (crop)
-    left = int(center_x - (crop_w / 2))
-    top = int(center_y - (crop_h * 0.35))
-    right = int(left + crop_w)
-    bottom = int(top + crop_h)
+def create_enhancements(base_img):
+    """Jana 6 variasi tona gambar seperti di 123passportphoto"""
+    variants = {}
+    variants["Original"] = base_img
     
-    # Tambah padding jika crop terkeluar dari imej asal
-    pad_left = max(0, -left)
-    pad_top = max(0, -top)
-    pad_right = max(0, right - img_w)
-    pad_bottom = max(0, bottom - img_h)
+    # 1. Cerah sikit
+    variants["Enhancement 1 (Cerah)"] = ImageEnhance.Brightness(base_img).enhance(1.08)
     
-    if pad_left or pad_top or pad_right or pad_bottom:
-        subject_img = ImageOps.expand(subject_img, border=(pad_left, pad_top, pad_right, pad_bottom), fill=(0, 0, 0, 0))
-        left += pad_left
-        right += pad_left
-        top += pad_top
-        bottom += pad_top
-
-    cropped = subject_img.crop((left, top, right, bottom))
-    resized_subject = cropped.resize((PASSPORT_WIDTH, PASSPORT_HEIGHT), Image.Resampling.LANCZOS)
+    # 2. Cerah + Kontras lembut
+    e2 = ImageEnhance.Brightness(base_img).enhance(1.10)
+    variants["Enhancement 2 (Studio)"] = ImageEnhance.Contrast(e2).enhance(1.08)
     
-    # 4. Tampal di atas canvas putih bersih
-    canvas = Image.new("RGBA", (PASSPORT_WIDTH, PASSPORT_HEIGHT), (255, 255, 255, 255))
-    canvas.paste(resized_subject, (0, 0), resized_subject)
+    # 3. Tajam + Jelas
+    e3 = ImageEnhance.Sharpness(base_img).enhance(1.35)
+    variants["Enhancement 3 (Tajam)"] = ImageEnhance.Contrast(e3).enhance(1.05)
     
-    return canvas.convert("RGB")
-
-def draw_guidelines(image_passport):
-    """Garis panduan standard Imigresen Malaysia (IMI)"""
-    overlay_img = image_passport.copy()
-    draw = ImageDraw.Draw(overlay_img)
-    w, h = PASSPORT_WIDTH, PASSPORT_HEIGHT
+    # 4. Cerah + Lebih berseri (Color + Brightness)
+    e4 = ImageEnhance.Brightness(base_img).enhance(1.14)
+    variants["Enhancement 4 (Berseri)"] = ImageEnhance.Color(e4).enhance(1.08)
     
-    # Margin atas kepala (10mm -> ~20% ketinggian)
-    top_margin_y = int(h * 0.20)
-    draw.line([(0, top_margin_y), (w, top_margin_y)], fill=(239, 68, 68), width=2)
+    # 5. Kontras tinggi + Tajam
+    e5 = ImageEnhance.Contrast(base_img).enhance(1.12)
+    variants["Enhancement 5 (High Contrast)"] = ImageEnhance.Sharpness(e5).enhance(1.20)
     
-    # Garis kedudukan dagu
-    chin_y = int(h * 0.78)
-    draw.line([(0, chin_y), (w, chin_y)], fill=(239, 68, 68), width=2)
-    
-    # Garis tengah simetri
-    draw.line([(w // 2, 0), (w // 2, h)], fill=(59, 130, 246), width=1)
-    
-    return overlay_img
+    return variants
 
 def generate_4r_sheet(passport_img):
-    """Menyusun 6 keping gambar pasport dalam saiz cetakan 4R (1800x1200 px @ 300DPI)"""
+    """Susun 6 keping dalam kertas 4R (1800x1200 px @ 300 DPI)"""
+    pw, ph = passport_img.size
     sheet_w, sheet_h = 1800, 1200
     sheet = Image.new("RGB", (sheet_w, sheet_h), (255, 255, 255))
     draw = ImageDraw.Draw(sheet)
     
     cols, rows = 3, 2
-    margin_x = (sheet_w - (cols * PASSPORT_WIDTH)) // (cols + 1)
-    margin_y = (sheet_h - (rows * PASSPORT_HEIGHT)) // (rows + 1)
+    margin_x = (sheet_w - (cols * pw)) // (cols + 1)
+    margin_y = (sheet_h - (rows * ph)) // (rows + 1)
     
     for r in range(rows):
         for c in range(cols):
-            x = margin_x + c * (PASSPORT_WIDTH + margin_x)
-            y = margin_y + r * (PASSPORT_HEIGHT + margin_y)
+            x = margin_x + c * (pw + margin_x)
+            y = margin_y + r * (ph + margin_y)
             sheet.paste(passport_img, (x, y))
-            draw.rectangle([x-1, y-1, x + PASSPORT_WIDTH + 1, y + PASSPORT_HEIGHT + 1], outline=(200, 200, 200), width=1)
-            
+            draw.rectangle([x-1, y-1, x + pw + 1, y + ph + 1], outline=(200, 200, 200), width=1)
     return sheet
 
-# --- Paparan Web ---
-st.markdown('<div class="main-title">🇲🇾 Penjana Gambar Pasport Malaysia</div>', unsafe_allow_html=True)
-st.markdown('<div class="sub-title">Cipta gambar pasport mengikut saiz rasmi 35mm x 50mm (Jabatan Imigresen Malaysia)</div>', unsafe_allow_html=True)
+# --- UI UTAMA ---
+st.markdown('<div class="main-title">🇲🇾 Penjana Gambar Pasport & Visa Malaysia</div>', unsafe_allow_html=True)
+st.markdown('<div class="sub-title">Pilih jenis dokumen, crop ikut garis panduan, pilih enhancement, dan muat turun!</div>', unsafe_allow_html=True)
 
-with st.expander("📌 Lihat Keperluan Rasmi Gambar Pasport Malaysia"):
-    st.markdown("""
-    - **Saiz Gambar:** 35 mm x 50 mm (Nisbah 7:10 / 413 x 591 piksel pada 300 DPI).
-    - **Latar Belakang:** Putih bersih (*Plain White* - RGB 255, 255, 255).
-    - **Saiz Muka:** Ketinggian muka mestilah merangkumi sekitar 50% - 60% tinggi gambar.
-    - **Margin Atas:** Ruang di atas kepala dianggarkan sekitar 10 mm.
-    """)
+tab1, tab2, tab3, tab4 = st.tabs([
+    "1️⃣ Pilih Jenis & Upload",
+    "2️⃣ Crop Gambar",
+    "3️⃣ Enhancement",
+    "4️⃣ Muat Turun & Cetak 4R"
+])
 
-# Sidebar Kawalan
-st.sidebar.header("⚙️ Tetapan & Kawalan")
-uploaded_file = st.sidebar.file_uploader("Muat Naik Gambar Asal", type=["jpg", "jpeg", "png"])
-
-use_ai_bg = st.sidebar.checkbox("Buang Latar Belakang (AI)", value=True)
-
-st.sidebar.subheader("🔍 Pelarasan Manual")
-scale = st.sidebar.slider("Saiz Zoom / Skala", min_value=0.5, max_value=2.0, value=1.0, step=0.05)
-shift_x = st.sidebar.slider("Anjakan Kiri / Kanan (X)", min_value=-250, max_value=250, value=0, step=5)
-shift_y = st.sidebar.slider("Anjakan Atas / Bawah (Y)", min_value=-250, max_value=250, value=0, step=5)
-
-show_guides = st.sidebar.checkbox("Tunjukkan Garis Panduan IMI", value=True)
+with tab1:
+    st.subheader("Pilih Jenis Dokumen Malaysia")
+    selected_preset = st.radio(
+        "Senarai saiz & warna latar belakang:",
+        list(PRESETS.keys()),
+        index=0
+    )
+    target_w, target_h, bg_color, bg_label = PRESETS[selected_preset]
+    st.info(f"Saiz dipilih: **{target_w} × {target_h} px** (300 DPI) | Latar Belakang: **{bg_label}**")
+    
+    uploaded_file = st.file_uploader("Muat naik gambar asal (JPG / PNG):", type=["jpg", "jpeg", "png"])
+    use_ai_bg = st.checkbox("Buang & tukar latar belakang secara automatik (AI)", value=REMBG_AVAILABLE)
 
 if uploaded_file is not None:
-    raw_image = Image.open(uploaded_file)
+    file_bytes = uploaded_file.getvalue()
     
-    col1, col2, col3 = st.columns([1, 1, 1.2])
-    
-    with col1:
-        st.subheader("1. Gambar Asal")
-        st.image(raw_image, use_container_width=True)
+    # Cache proses remove background supaya tak ulang setiap kali drag kotak crop
+    if use_ai_bg and REMBG_AVAILABLE:
+        if "processed_key" not in st.session_state or st.session_state["processed_key"] != (file_bytes, selected_preset):
+            with st.spinner("Sedang menukar latar belakang dengan AI..."):
+                subject_rgba = remove_bg_cached(file_bytes)
+                st.session_state["subject_rgba"] = subject_rgba
+                st.session_state["processed_key"] = (file_bytes, selected_preset)
+        base_rgba = st.session_state["subject_rgba"]
+    else:
+        base_rgba = Image.open(io.BytesIO(file_bytes)).convert("RGBA")
         
-    with st.spinner("Memproses gambar pasport..."):
-        final_passport = process_passport_image(
-            raw_image, 
-            perform_bg_remove=use_ai_bg,
-            scale_factor=scale,
-            shift_x=shift_x,
-            shift_y=shift_y
-        )
-    
-    with col2:
-        st.subheader("2. Hasil Pasport (35x50mm)")
-        display_img = draw_guidelines(final_passport) if show_guides else final_passport
-        st.image(display_img, caption="Pra-tonton Hasil (413x591 px @ 300DPI)", use_container_width=True)
-        
-        buf_single = io.BytesIO()
-        final_passport.save(buf_single, format="JPEG", quality=95, dpi=(300, 300))
-        st.download_button(
-            label="💾 Muat Turun Pasport (JPG)",
-            data=buf_single.getvalue(),
-            file_name="passport_malaysia_35x50.jpg",
-            mime="image/jpeg",
-            use_container_width=True
-        )
+    # Gabungkan subjek dengan warna latar belakang pilihan (Putih / Biru)
+    bg_layer = Image.new("RGBA", base_rgba.size, bg_color)
+    bg_layer.paste(base_rgba, (0, 0), base_rgba)
+    composed_rgb = bg_layer.convert("RGB")
 
-    with col3:
-        st.subheader("3. Helaian Cetak 4R (6 Keping)")
-        sheet_4r = generate_4r_sheet(final_passport)
-        st.image(sheet_4r, caption="Helaian Cetakan 4R Sedia Dicetak", use_container_width=True)
+    with tab2:
+        st.subheader("Seret Kotak Untuk Crop Gambar")
+        st.caption("Tarik bucu atau geser kotak biru supaya muka berada di tengah-tengah.")
         
-        buf_4r = io.BytesIO()
-        sheet_4r.save(buf_4r, format="JPEG", quality=95, dpi=(300, 300))
-        st.download_button(
-            label="🖨️ Muat Turun Helaian Cetak 4R (JPG)",
-            data=buf_4r.getvalue(),
-            file_name="passport_malaysia_4R_sheet.jpg",
-            mime="image/jpeg",
-            use_container_width=True
-        )
+        col_crop, col_prev = st.columns([2, 1])
+        with col_crop:
+            aspect_ratio = (target_w, target_h)
+            cropped_img = st_cropper(
+                composed_rgb,
+                realtime_update=True,
+                box_color="#2563EB",
+                aspect_ratio=aspect_ratio,
+                key="passport_cropper"
+            )
+            
+        final_resized = cropped_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        
+        with col_prev:
+            st.markdown("**Pra-tonton dengan Garis Panduan:**")
+            st.image(draw_guidelines(final_resized), caption="Garis atas kepala & dagu", use_container_width=True)
+
+    with tab3:
+        st.subheader("Pilih Variasi Enhancement Terbaik")
+        variants = create_enhancements(final_resized)
+        variant_names = list(variants.keys())
+        
+        # Paparkan dalam grid 3 kolum x 2 baris
+        cols_r1 = st.columns(3)
+        for i in range(3):
+            with cols_r1[i]:
+                st.markdown(f"**{variant_names[i]}**")
+                st.image(variants[variant_names[i]], use_container_width=True)
+                
+        cols_r2 = st.columns(3)
+        for i in range(3, 6):
+            with cols_r2[i - 3]:
+                st.markdown(f"**{variant_names[i]}**")
+                st.image(variants[variant_names[i]], use_container_width=True)
+                
+        chosen_name = st.radio("Pilih gambar akhir anda:", variant_names, horizontal=True)
+        chosen_img = variants[chosen_name]
+
+    with tab4:
+        st.subheader("Muat Turun Hasil Akhir")
+        c1, c2 = st.columns([1, 1.5])
+        
+        with c1:
+            st.markdown(f"**Gambar Tunggal ({chosen_name})**")
+            st.image(chosen_img, width=250)
+            
+            buf_single = io.BytesIO()
+            chosen_img.save(buf_single, format="JPEG", quality=95, dpi=(300, 300))
+            st.download_button(
+                label="💾 Muat Turun Gambar Tunggal (JPG)",
+                data=buf_single.getvalue(),
+                file_name=f"gambar_rasmi_{target_w}x{target_h}.jpg",
+                mime="image/jpeg",
+                use_container_width=True
+            )
+            
+        with c2:
+            st.markdown("**Helaian Cetak 4R (6 Keping)**")
+            sheet_4r = generate_4r_sheet(chosen_img)
+            st.image(sheet_4r, use_container_width=True)
+            
+            buf_4r = io.BytesIO()
+            sheet_4r.save(buf_4r, format="JPEG", quality=95, dpi=(300, 300))
+            st.download_button(
+                label="🖨️ Muat Turun Helaian Cetak 4R (JPG)",
+                data=buf_4r.getvalue(),
+                file_name="helaian_4R_6keping.jpg",
+                mime="image/jpeg",
+                use_container_width=True
+            )
 else:
-    st.info("👈 Sila muat naik gambar berformat JPG atau PNG di sidebar sebelah kiri untuk bermula.")
+    with tab2:
+        st.warning("Sila muat naik gambar dahulu di tab **1️⃣ Pilih Jenis & Upload**.")
+    with tab3:
+        st.warning("Sila muat naik gambar dahulu di tab **1️⃣ Pilih Jenis & Upload**.")
+    with tab4:
+        st.warning("Sila muat naik gambar dahulu di tab **1️⃣ Pilih Jenis & Upload**.")
